@@ -28,6 +28,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-unknown-linux-musl
 
+      - name: Build shared library
+        run: cargo build --release --locked --lib
+
       - name: Package release
         run: |
           set -euo pipefail
@@ -36,7 +39,12 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/takumi-render "dist/${name}/"
           cp README.md LICENSE "dist/${name}/"
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
-          (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
+          lib_name="libtakumi_render-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${lib_name}"
+          cp target/release/libtakumi_render.so "dist/${lib_name}/"
+          cp README.md LICENSE "dist/${lib_name}/"
+          tar -czf "dist/${lib_name}.tar.gz" -C dist "${lib_name}"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

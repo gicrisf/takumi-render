@@ -2,8 +2,12 @@
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::Mutex;
 use takumi::prelude::{
     Bitmap, FontResource, Fonts, FromHtmlOptions, OutputFormat, RenderOptions, StyleSheet, Viewport,
 };
@@ -140,6 +144,161 @@ fn is_font(path: &Path) -> bool {
     )
 }
 
+pub const TAKUMI_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+pub struct TakumiHandle {
+    fonts: Mutex<Fonts>,
+}
+
+unsafe fn set_error(err_out: *mut *mut c_char, message: impl Into<String>) {
+    if err_out.is_null() {
+        return;
+    }
+    let cleaned = message.into().replace('\0', " ");
+    let text = CString::new(cleaned)
+        .unwrap_or_else(|_| CString::new("takumi error").expect("static error string"));
+    unsafe {
+        *err_out = text.into_raw();
+    }
+}
+
+unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str> {
+    if ptr.is_null() {
+        bail!("{name} is null");
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .with_context(|| format!("{name} is not valid UTF-8"))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takumi_abi_version() -> u32 {
+    TAKUMI_ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takumi_new(
+    font_dirs: *const *const c_char,
+    font_dir_count: usize,
+    err_out: *mut *mut c_char,
+) -> *mut TakumiHandle {
+    if !err_out.is_null() {
+        unsafe {
+            *err_out = ptr::null_mut();
+        }
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut TakumiHandle> {
+        if font_dir_count > 0 && font_dirs.is_null() {
+            bail!("font_dirs is null");
+        }
+        let mut dirs = Vec::with_capacity(font_dir_count);
+        for index in 0..font_dir_count {
+            let ptr = unsafe { *font_dirs.add(index) };
+            let dir = unsafe { cstr_to_str(ptr, "font_dirs entry") }?;
+            if dir.is_empty() {
+                bail!("font_dirs entry {index} is empty");
+            }
+            dirs.push(PathBuf::from(dir));
+        }
+        let fonts = load_fonts(&dirs)?;
+        Ok(Box::into_raw(Box::new(TakumiHandle {
+            fonts: Mutex::new(fonts),
+        })))
+    }));
+    match result {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err)) => {
+            unsafe {
+                set_error(err_out, format!("{err:#}"));
+            }
+            ptr::null_mut()
+        }
+        Err(_) => {
+            unsafe {
+                set_error(err_out, "panic in takumi_new");
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takumi_free(handle: *mut TakumiHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(handle));
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takumi_render_html_to_file(
+    handle: *mut TakumiHandle,
+    html: *const u8,
+    html_len: usize,
+    width: u32,
+    height: u32,
+    output_path: *const c_char,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    if !err_out.is_null() {
+        unsafe {
+            *err_out = ptr::null_mut();
+        }
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        if handle.is_null() {
+            bail!("takumi handle is null");
+        }
+        let html = if html_len == 0 {
+            ""
+        } else {
+            if html.is_null() {
+                bail!("html is null");
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(html, html_len) };
+            std::str::from_utf8(bytes).context("html is not valid UTF-8")?
+        };
+        let output_path = unsafe { cstr_to_str(output_path, "output_path") }?;
+        if output_path.is_empty() {
+            bail!("output_path is empty");
+        }
+        let fonts = unsafe { &*handle }
+            .fonts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("takumi handle lock poisoned"))?;
+        let png = render_html(html, width, height, &fonts)?;
+        write_png(Path::new(output_path), &png)
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            unsafe {
+                set_error(err_out, format!("{err:#}"));
+            }
+            -1
+        }
+        Err(_) => {
+            unsafe {
+                set_error(err_out, "panic in takumi_render_html_to_file");
+            }
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn takumi_string_free(text: *mut c_char) {
+    if text.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(CString::from_raw(text));
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +390,17 @@ mod tests {
     fn requires_a_font_directory() {
         let error = load_fonts(&[]).err().unwrap();
         assert!(error.to_string().contains("--fonts-dir"));
+    }
+
+    #[test]
+    fn ffi_reports_errors_and_frees_strings() {
+        let mut err: *mut c_char = ptr::null_mut();
+        let handle = takumi_new(ptr::null(), 0, &mut err);
+        assert!(handle.is_null());
+        assert!(!err.is_null());
+        let message = unsafe { CStr::from_ptr(err) }.to_str().unwrap().to_string();
+        takumi_string_free(err);
+        assert!(message.contains("fonts-dir"));
+        assert_eq!(takumi_abi_version(), TAKUMI_ABI_VERSION);
     }
 }

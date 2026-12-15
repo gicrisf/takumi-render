@@ -1,11 +1,16 @@
 [package]
 name = "takumi-render"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 description = "Render HTML and CSS to PNG with Takumi, without Node.js."
 publish = false
+
+[lib]
+name = "takumi_render"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
