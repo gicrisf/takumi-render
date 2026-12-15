@@ -7,7 +7,6 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
 use takumi::prelude::{
     Bitmap, FontResource, Fonts, FromHtmlOptions, OutputFormat, RenderOptions, StyleSheet, Viewport,
 };
@@ -148,7 +147,7 @@ pub const TAKUMI_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
 pub struct TakumiHandle {
-    fonts: Mutex<Fonts>,
+    fonts: Fonts,
 }
 
 unsafe fn set_error(err_out: *mut *mut c_char, message: impl Into<String>) {
@@ -202,9 +201,7 @@ pub extern "C" fn takumi_new(
             dirs.push(PathBuf::from(dir));
         }
         let fonts = load_fonts(&dirs)?;
-        Ok(Box::into_raw(Box::new(TakumiHandle {
-            fonts: Mutex::new(fonts),
-        })))
+        Ok(Box::into_raw(Box::new(TakumiHandle { fonts })))
     }));
     match result {
         Ok(Ok(handle)) => handle,
@@ -265,11 +262,8 @@ pub extern "C" fn takumi_render_html_to_file(
         if output_path.is_empty() {
             bail!("output_path is empty");
         }
-        let fonts = unsafe { &*handle }
-            .fonts
-            .lock()
-            .map_err(|_| anyhow::anyhow!("takumi handle lock poisoned"))?;
-        let png = render_html(html, width, height, &fonts)?;
+        let handle_ref = unsafe { &*handle };
+        let png = render_html(html, width, height, &handle_ref.fonts)?;
         write_png(Path::new(output_path), &png)
     }));
     match result {
